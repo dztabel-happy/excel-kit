@@ -68,7 +68,6 @@ jobs:
         include:
           - {os: windows-2022, target: windows-x64, program: excel-kit-windows-x64.exe}
           - {os: macos-15, target: macos-arm64, program: excel-kit-macos-arm64}
-          - {os: macos-15-intel, target: macos-x64, program: excel-kit-macos-x64}
           - {os: ubuntu-24.04, target: linux-x64, program: excel-kit-linux-x64}
     defaults:
       run:
