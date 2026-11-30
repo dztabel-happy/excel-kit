@@ -109,9 +109,10 @@ jobs:
             done
           fi
           exit "$status"
-      - name: Build and start the native CLI
+      - name: Build the native CLI and third-party notices
+        run: bun run scripts/build.ts ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1
+      - name: Start the native CLI
         run: |
-          bun run scripts/build.ts ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1
           "./build/$PROGRAM" version > "$RUNNER_TEMP/version.json" 2>&1
           node -p 'require("./build/manifest.json").artifacts[0].sha256' >> "$GITHUB_STEP_SUMMARY"
       - name: Windows CLI acceptance
