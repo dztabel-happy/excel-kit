@@ -95,14 +95,14 @@ jobs:
           export GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'"
           git init --quiet
           git remote add origin git@github.com:dztabel-happy/excel-kit-core.git
-          filter=(--filter=blob:none)
+          filter=--filter=blob:none
           case "$GITHUB_JOB" in
-            native-validation) filter=() ;;
+            native-validation) filter=--no-filter ;;
             build) git sparse-checkout set --cone src scripts tests recipes skills/excel-kit distribution docs/goals/phase-17-large-workbook-memory/evidence/delivery/public-01 ;;
             publish) printf '%s\n' '/scripts/publish_public_packages.py' | git sparse-checkout set --no-cone --stdin ;;
             *) exit 1 ;;
           esac
-          git fetch --quiet --no-tags --depth=1 "${filter[@]}" origin "$CORE_SHA"
+          git fetch --quiet --no-tags --depth=1 "$filter" origin "$CORE_SHA"
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$CORE_SHA"
       - &setup-bun
