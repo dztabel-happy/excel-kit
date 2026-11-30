@@ -23,6 +23,8 @@ on:
 permissions:
   actions: read
   contents: read
+env:
+  CORE_SHA: ${{ inputs.core_sha }}
 concurrency:
   group: ${{ inputs.validate_only && format('excel-kit-validation-{0}-{1}', github.ref, inputs.core_sha) || 'excel-kit-release' }}
   cancel-in-progress: false
@@ -34,18 +36,16 @@ jobs:
       - name: Identify the source and public workflow revision
         shell: bash
         env:
-          CORE_SHA: ${{ inputs.core_sha }}
           VALIDATE_ONLY: ${{ inputs.validate_only }}
           PUBLISH: ${{ inputs.publish }}
           REHEARSAL: ${{ inputs.rehearsal_run_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          test "$GITHUB_REF" = refs/heads/main
           [[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
           if [[ "$VALIDATE_ONLY" == true ]]; then
             [[ "$PUBLISH" == false && -z "$REHEARSAL" ]]
-          else
-            test "$GITHUB_REF" = refs/heads/main
           fi
           if [[ "$PUBLISH" == true ]]; then
             [[ "$REHEARSAL" =~ ^[0-9]+$ ]]
@@ -73,20 +73,43 @@ jobs:
       run:
         shell: bash
     env:
-      CORE_SHA: ${{ inputs.core_sha }}
       PROGRAM: ${{ matrix.program }}
       PYTHONUTF8: '1'
       NO_COLOR: '1'
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/excel-kit-core
-          ref: ${{ inputs.core_sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+      - &checkout-core
+        name: Check out the reviewed private commit
+        shell: bash
+        env:
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: |
+          set -eu
+          exec > "$RUNNER_TEMP/core-checkout.log" 2>&1
+          key=$(mktemp)
+          trap 'rm -f -- "$key" "${hosts:-}"' EXIT
+          hosts=$(mktemp)
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          unset DEPLOY_KEY
+          # GitHub's published Ed25519 host key, also used on Git for Windows.
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'"
+          git init --quiet
+          git remote add origin git@github.com:dztabel-happy/excel-kit-core.git
+          filter=(--filter=blob:none)
+          case "$GITHUB_JOB" in
+            native-validation) filter=() ;;
+            build) git sparse-checkout set --cone src scripts tests recipes skills/excel-kit distribution docs/goals/phase-17-large-workbook-memory/evidence/delivery/public-01 ;;
+            publish) printf '%s\n' '/scripts/publish_public_packages.py' | git sparse-checkout set --no-cone --stdin ;;
+            *) exit 1 ;;
+          esac
+          git fetch --quiet --no-tags --depth=1 "${filter[@]}" origin "$CORE_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+      - &setup-bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version: 1.4.2
+          no-cache: true
       - name: Check source and install dependencies
         run: |
           test "$(git rev-parse HEAD)" = "$CORE_SHA"
@@ -132,27 +155,10 @@ jobs:
     outputs:
       version: ${{ steps.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/excel-kit-core
-          ref: ${{ inputs.core_sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
-          sparse-checkout: |
-            src
-            scripts
-            tests
-            recipes
-            skills/excel-kit
-            distribution
-            docs/goals/phase-17-large-workbook-memory/evidence/delivery/public-01
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-        with:
-          bun-version: 1.4.2
+      - *checkout-core
+      - *setup-bun
       - name: Build and check distribution packages
         id: prepare
-        env:
-          CORE_SHA: ${{ inputs.core_sha }}
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$CORE_SHA"
@@ -170,7 +176,7 @@ jobs:
           private_step compile bun run scripts/build.ts --outdir "$RUNNER_TEMP/programs"
           private_step prepare python3 scripts/prepare_public_distribution.py "$RUNNER_TEMP/prepared" --programs "$RUNNER_TEMP/programs"
           private_step pack python3 scripts/pack_release_tarballs.py "$RUNNER_TEMP/prepared"
-          python3 scripts/publish_public_packages.py "$RUNNER_TEMP/prepared"
+          private_step preflight python3 scripts/publish_public_packages.py "$RUNNER_TEMP/prepared"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -204,14 +210,7 @@ jobs:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
-        with:
-          repository: dztabel-happy/excel-kit-core
-          ref: ${{ inputs.core_sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: /scripts/publish_public_packages.py
+      - *checkout-core
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: release-packages
@@ -224,8 +223,6 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Bind downloaded packages to the rehearsed private source
         id: identity
-        env:
-          CORE_SHA: ${{ inputs.core_sha }}
         run: |
           set -eu
           version=$(jq -er 'map(.version)|unique|select(length==1)|first' prepared/npm-pack.json)
@@ -240,8 +237,8 @@ jobs:
         run: |
           set -eu
           test -n "$NODE_AUTH_TOKEN" || { echo "Configure NPM_TOKEN in repository Actions secrets."; exit 1; }
-          npm whoami --registry=https://registry.npmjs.org/
-          python3 scripts/publish_public_packages.py prepared --publish
+          npm whoami --registry=https://registry.npmjs.org/ > "$RUNNER_TEMP/npm-whoami.log" 2>&1
+          python3 scripts/publish_public_packages.py prepared --publish > "$RUNNER_TEMP/private-publish.log" 2>&1
       - name: Publish verified ZIPs
         env:
           GH_TOKEN: ${{ github.token }}
