@@ -1,0 +1,92 @@
+name: Verify ExcelKit
+run-name: Verify ExcelKit ${{ inputs.core_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      core_sha:
+        description: Reviewed private commit (40 lowercase hex characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: excel-kit-verify-${{ inputs.core_sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+
+# This log is public. Command output stays in files on the runner; the log shows the commit, the platform and the
+# results. Nothing is published, uploaded or cached.
+jobs:
+  verify:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # One job per delivered platform.
+        include:
+          - {platform: macos-arm64, runner: macos-15, target: macos-arm64, program: excel-kit, python: arm64}
+          - {platform: windows-x64, runner: windows-2025, target: windows-x64, program: excel-kit.exe, python: x64}
+          - {platform: windows-arm64, runner: windows-11-arm, target: windows-x64, program: excel-kit.exe, python: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      CORE_SHA: ${{ inputs.core_sha }}
+      TARGET: ${{ matrix.target }}
+      PROGRAM: dist/${{ matrix.target }}/${{ matrix.program }}
+      # The delivered build calls this version of Bun the same way.
+      BUN: npm exec --yes --allow-scripts=bun --package=bun@1.4.2 -- bun
+      PYTHONUTF8: '1'
+      NO_COLOR: '1'
+    steps:
+      # The key goes to an agent and never to a file: Windows would refuse one that other accounts can read.
+      - name: Check out the reviewed commit
+        env:
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Dispatch from main with a full commit SHA.'; exit 1; }
+          exec > "$RUNNER_TEMP/checkout.log" 2>&1
+          eval "$(/usr/bin/ssh-agent -s)"
+          trap '/usr/bin/ssh-agent -k' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' | /usr/bin/ssh-add -
+          unset DEPLOY_KEY
+          hosts=$(mktemp)
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+          export GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts'"
+          git init --quiet
+          git remote add origin git@github.com:dztabel-happy/excel-kit-core.git
+          git fetch --quiet --no-tags --depth=1 origin "$CORE_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$CORE_SHA"
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.python }}
+      - name: Build the program and assemble the skill
+        run: |
+          {
+            $BUN install --frozen-lockfile
+            $BUN run scripts/build.ts "$TARGET" --outdir "dist/$TARGET"
+            $BUN run scripts/stage-skill.ts dist/skill > "$RUNNER_TEMP/skill.json"
+            test -z "$(git status --porcelain --untracked-files=no)"
+          } > "$RUNNER_TEMP/build.log" 2>&1
+      - name: Use them on real workbooks
+        run: |
+          python scripts/validate_phase.py --binary "$PROGRAM" --skill dist/skill --output dist/acceptance > "$RUNNER_TEMP/acceptance.log" 2>&1
+          python -c 'import json, sys; skill = json.load(open(sys.argv[2])); assert skill["commit"] == sys.argv[3]; print(sys.argv[1], json.load(open("package.json"))["version"], "skill", skill["files"], "files", skill["sha256"])' \
+            '${{ matrix.platform }}' "$RUNNER_TEMP/skill.json" "$CORE_SHA"
+      # Windows ARM64 ships the x64 program, so the x64 job covers its tests. Here it is built and used under emulation.
+      - name: Typecheck and run every test
+        if: matrix.platform != 'windows-arm64'
+        run: |
+          $BUN run typecheck > "$RUNNER_TEMP/typecheck.log" 2>&1
+          status=0
+          $BUN test ./tests/ --timeout=30000 > "$RUNNER_TEMP/tests.log" 2>&1 || status=$?
+          sed -nE 's/^[[:space:]]*([0-9]+) (pass|skip|fail)[[:space:]]*$/\1 \2/p' "$RUNNER_TEMP/tests.log"
+          exit "$status"
