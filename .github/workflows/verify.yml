@@ -25,11 +25,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One job per delivered platform.
+        # One job per delivered program.
         include:
           - {platform: macos-arm64, runner: macos-15, target: macos-arm64, program: excel-kit, python: arm64}
           - {platform: windows-x64, runner: windows-2025, target: windows-x64, program: excel-kit.exe, python: x64}
-          - {platform: windows-arm64, runner: windows-11-arm, target: windows-x64, program: excel-kit.exe, python: arm64}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
@@ -81,9 +80,7 @@ jobs:
           python scripts/validate_phase.py --binary "$PROGRAM" --skill dist/skill --output dist/acceptance > "$RUNNER_TEMP/acceptance.log" 2>&1
           python -c 'import json, sys; skill = json.load(open(sys.argv[2])); assert skill["commit"] == sys.argv[3]; print(sys.argv[1], json.load(open("package.json"))["version"], "skill", skill["files"], "files", skill["sha256"])' \
             '${{ matrix.platform }}' "$RUNNER_TEMP/skill.json" "$CORE_SHA"
-      # Windows ARM64 ships the x64 program, so the x64 job covers its tests. Here it is built and used under emulation.
       - name: Typecheck and run every test
-        if: matrix.platform != 'windows-arm64'
         run: |
           $BUN run typecheck > "$RUNNER_TEMP/typecheck.log" 2>&1
           status=0
